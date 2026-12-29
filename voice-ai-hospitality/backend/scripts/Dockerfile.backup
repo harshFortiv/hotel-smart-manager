@@ -1,0 +1,7 @@
+FROM postgres:16-alpine
+USER root
+RUN mkdir -p /backups && chown postgres:postgres /backups && chmod 700 /backups
+COPY backup-db.sh /usr/local/bin/backup-db.sh
+RUN chmod 500 /usr/local/bin/backup-db.sh
+USER postgres
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/backup-db.sh"]

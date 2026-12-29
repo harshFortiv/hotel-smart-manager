@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.production
+node_modules/
+dist/
+*.tsbuildinfo
+.pytest_cache/
+.coverage
+*.db
+backend/storage/
+backend/private_documents/
+private_documents/
+postgres_backups/
