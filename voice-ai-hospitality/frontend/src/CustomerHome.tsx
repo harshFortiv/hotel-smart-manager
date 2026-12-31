@@ -1,18 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Building2, ClipboardList, Headphones, LogOut, PhoneCall, PlusCircle, RefreshCw,
+  Building2, ClipboardList, FileText, Headphones, LogOut, PhoneCall, PlusCircle, RefreshCw,
   UserRound, Utensils,
 } from 'lucide-react';
 import { get, patch, postNoBody, setToken } from './api';
 import CallbackRequest from './CallbackRequest';
 import CreateRequest from './CreateRequest';
+import GuestDocuments from './GuestDocuments';
 import MyCalls from './MyCalls';
 import MyRequests from './MyRequests';
 import PropertyDetails from './PropertyDetails';
 import VoiceAssistant from './VoiceAssistant';
 import { errorMessage, PortalUser, Property, ServiceRequest, CallRecord } from './portalTypes';
 
-type Tab = 'Home' | 'Property' | 'Create Request' | 'My Requests' | 'Talk to AI' | 'Request Callback' | 'My Calls' | 'My Profile';
+type Tab = 'Home' | 'Property' | 'Create Request' | 'My Requests' | 'Talk to AI' | 'Request Callback' | 'My Calls' | 'My Documents' | 'My Profile';
 type RequestList = { items: ServiceRequest[] };
 type CallList = { items: CallRecord[] };
 
@@ -85,7 +86,7 @@ export default function CustomerHome({ user: initialUser, onLogout }: { user: Po
   const navigation: Array<[Tab, typeof Building2]> = [
     ['Home', Building2], ['Property', Building2], ['Create Request', PlusCircle],
     ['My Requests', ClipboardList], ['Talk to AI', Headphones], ['Request Callback', PhoneCall],
-    ['My Calls', PhoneCall], ['My Profile', UserRound],
+    ['My Calls', PhoneCall], ['My Documents', FileText], ['My Profile', UserRound],
   ];
 
   return (
@@ -145,6 +146,7 @@ export default function CustomerHome({ user: initialUser, onLogout }: { user: Po
             {tab === 'Talk to AI' && <VoiceAssistant/>}
             {tab === 'Request Callback' && <CallbackRequest userName={user.full_name} phone={user.phone}/>}
             {tab === 'My Calls' && <MyCalls calls={calls} loading={loading}/>}
+            {tab === 'My Documents' && <GuestDocuments user={user}/>}
             {tab === 'My Profile' && <section className="portal-panel customer-profile">
               <div className="portal-section-heading"><div><span className="portal-eyebrow">ACCOUNT</span><h2>My profile</h2></div></div>
               {profileNotice && <div className="portal-success" role="status">{profileNotice}</div>}

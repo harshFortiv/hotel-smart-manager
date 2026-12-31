@@ -1,48 +1,43 @@
 import { FormEvent, useState } from 'react';
 
+export type UserRole = 'admin' | 'staff' | 'guest';
 export type ManagedUser = {
   id: number;
   full_name: string;
   email: string | null;
   phone: string | null;
   username: string;
-  role: string;
+  role: UserRole;
   hotel_id: number | null;
   is_active: boolean;
+  can_review_documents: boolean;
   created_at: string;
 };
-export type HotelOption = { id: number; name: string };
 type UserPayload = {
   full_name: string;
   email: string;
   phone: string;
-  role: string;
-  hotel_id: number;
+  role: UserRole;
   is_active: boolean;
+  can_review_documents: boolean;
   password?: string;
 };
 
 export default function CreateUserModal({
   current,
-  hotels,
-  initialHotelId,
-  actorRole,
   onClose,
   onSave,
 }: {
   current: ManagedUser | null;
-  hotels: HotelOption[];
-  initialHotelId: number | null;
-  actorRole: string;
   onClose: () => void;
   onSave: (payload: UserPayload) => Promise<void>;
 }) {
   const [fullName, setFullName] = useState(current?.full_name || '');
   const [email, setEmail] = useState(current?.email || '');
   const [phone, setPhone] = useState(current?.phone || '');
-  const [role, setRole] = useState(current?.role || 'guest');
-  const [hotelId, setHotelId] = useState(String(current?.hotel_id || initialHotelId || hotels[0]?.id || ''));
+  const [role, setRole] = useState<UserRole>(current?.role || 'guest');
   const [active, setActive] = useState(current?.is_active ?? true);
+  const [canReviewDocuments, setCanReviewDocuments] = useState(current?.can_review_documents ?? false);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
@@ -66,8 +61,8 @@ export default function CreateUserModal({
         email: email.trim().toLowerCase(),
         phone: phone.trim(),
         role,
-        hotel_id: Number(hotelId),
         is_active: active,
+        can_review_documents: role === 'staff' && canReviewDocuments,
         ...(password ? { password } : {}),
       });
     } catch (reason) {
@@ -77,9 +72,7 @@ export default function CreateUserModal({
     }
   }
 
-  const roles = actorRole === 'super_admin'
-    ? [['hotel_admin', 'Hotel Admin'], ['receptionist', 'Staff / Receptionist'], ['document_reviewer', 'Document Reviewer'], ['guest', 'Regular User / Guest']]
-    : [['receptionist', 'Staff / Receptionist'], ['document_reviewer', 'Document Reviewer'], ['guest', 'Regular User / Guest']];
+  const roles: [UserRole, string][] = [['admin', 'Admin'], ['staff', 'Staff'], ['guest', 'Guest']];
 
   return (
     <div className="portal-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
@@ -90,15 +83,19 @@ export default function CreateUserModal({
           <label>Full name<input autoFocus value={fullName} onChange={(event) => setFullName(event.target.value)} minLength={1} maxLength={180} required/></label>
           <label>Email address<input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} maxLength={180} required/></label>
           <label>Phone number<input type="tel" autoComplete="tel" value={phone} onChange={(event) => setPhone(event.target.value)} minLength={5} maxLength={40} required/></label>
-          <label>Role<select value={role} onChange={(event) => setRole(event.target.value)}>{roles.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
-          <label>Assigned property<select value={hotelId} onChange={(event) => setHotelId(event.target.value)} disabled={actorRole === 'hotel_admin'} required>
-            <option value="" disabled>Select a property</option>{hotels.map((hotel) => <option value={hotel.id} key={hotel.id}>{hotel.name}</option>)}
-          </select></label>
+          <label>Role<select value={role} onChange={(event) => {
+            const nextRole = event.target.value;
+            if (nextRole === 'admin' || nextRole === 'staff' || nextRole === 'guest') {
+              setRole(nextRole);
+              if (nextRole !== 'staff') setCanReviewDocuments(false);
+            }
+          }}>{roles.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
           <label className="user-active-toggle"><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)}/> Account active</label>
+          {role === 'staff' && <label className="user-active-toggle"><input type="checkbox" checked={canReviewDocuments} onChange={(event) => setCanReviewDocuments(event.target.checked)}/> Can review documents</label>}
           <label>{current ? 'New password (optional)' : 'Password'}<input type="password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} minLength={password ? 12 : undefined} required={!current}/></label>
           <label>{current ? 'Confirm new password' : 'Confirm password'}<input type="password" autoComplete="new-password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} required={!current || Boolean(password)}/></label>
-          <p className="portal-wide portal-muted">Passwords must be at least 12 characters. Administrative roles cannot be assigned to yourself from this form.</p>
-          <div className="portal-form-actions"><button type="button" className="portal-secondary" onClick={onClose}>Cancel</button><button className="portal-primary" disabled={busy || !hotelId}>{busy ? 'Saving…' : current ? 'Save changes' : 'Create user'}</button></div>
+          <p className="portal-wide portal-muted">Passwords must be at least 12 characters. Only Admins can assign account roles.</p>
+          <div className="portal-form-actions"><button type="button" className="portal-secondary" onClick={onClose}>Cancel</button><button className="portal-primary" disabled={busy}>{busy ? 'Saving…' : current ? 'Save changes' : 'Create user'}</button></div>
         </form>
       </section>
     </div>

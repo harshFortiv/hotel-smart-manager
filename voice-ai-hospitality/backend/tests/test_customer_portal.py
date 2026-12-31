@@ -10,8 +10,10 @@ from app.api import customer_routes
 from app.config import settings
 from app.database import Base, get_db
 from app.main import app
-from app.models import Call, Guest, Hotel, Room, StaffUser, Transcript, UserActivity
+from app.models import Call, Guest, Hotel, HotelVoiceAgent, Room, StaffUser, Transcript, UserActivity
 from app.security import create_access_token, hash_password
+from app.services.fish_audio_agents import FishAudioAgentService
+from twilio.request_validator import RequestValidator
 
 PDF = b"%PDF-1.7\nportal test file"
 PASSWORD = "correct horse battery staple"
@@ -41,20 +43,19 @@ def portal_client(tmp_path, monkeypatch):
                 check_in_time="14:00",
                 services=["Laundry"],
             ),
-            Hotel(id=20, name="Hill Hotel", timezone="Asia/Kolkata"),
         ])
         db.flush()
         db.add_all([
-            StaffUser(id=1, username="super", full_name="Super Admin", email="super@example.com", password_hash=hash_password(PASSWORD), role="super_admin", hotel_id=None),
-            StaffUser(id=2, username="manager", full_name="Hotel Manager", email="manager@example.com", password_hash=hash_password(PASSWORD), role="hotel_admin", hotel_id=10),
-            StaffUser(id=3, username="frontdesk", full_name="Front Desk", email="frontdesk@example.com", password_hash=hash_password(PASSWORD), role="receptionist", hotel_id=10),
+            StaffUser(id=1, username="admin", full_name="Admin", email="admin@example.com", password_hash=hash_password(PASSWORD), role="admin", hotel_id=10),
+            StaffUser(id=2, username="manager", full_name="Hotel Admin", email="manager@example.com", password_hash=hash_password(PASSWORD), role="admin", hotel_id=10),
+            StaffUser(id=3, username="frontdesk", full_name="Front Desk", email="frontdesk@example.com", password_hash=hash_password(PASSWORD), role="staff", hotel_id=10),
             StaffUser(id=4, username="guest@example.com", full_name="Guest One", email="guest@example.com", phone="+911234567890", password_hash=hash_password(PASSWORD), role="guest", hotel_id=10),
-            StaffUser(id=5, username="guest2@example.com", full_name="Guest Two", email="guest2@example.com", phone="+919876543210", password_hash=hash_password(PASSWORD), role="guest", hotel_id=20),
+            StaffUser(id=5, username="guest2@example.com", full_name="Guest Two", email="guest2@example.com", phone="+919876543210", password_hash=hash_password(PASSWORD), role="guest", hotel_id=10),
         ])
         db.flush()
         db.add_all([
             Guest(id=101, hotel_id=10, name="Guest One", phone="+911234567890", email="guest@example.com", account_user_id=4),
-            Guest(id=201, hotel_id=20, name="Guest Two", phone="+919876543210", email="guest2@example.com", account_user_id=5),
+            Guest(id=201, hotel_id=10, name="Guest Two", phone="+919876543210", email="guest2@example.com", account_user_id=5),
             Room(id=301, hotel_id=10, room_number="A-101", room_type="Deluxe", price_per_night=200, capacity=2),
         ])
         db.commit()
@@ -67,11 +68,11 @@ def portal_client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "document_storage_path", str(tmp_path / "private"))
     monkeypatch.setattr(settings, "max_document_size_bytes", 1024)
     monkeypatch.setattr(settings, "fish_api_key", "")
-    monkeypatch.setattr(settings, "llm_api_key", "")
+    monkeypatch.setattr(settings, "fish_agent_id", "")
     with TestClient(app) as client:
         with TestSession() as db:
             client.tokens = {
-                "super": create_access_token(db.get(StaffUser, 1)),
+                "admin": create_access_token(db.get(StaffUser, 1)),
                 "manager": create_access_token(db.get(StaffUser, 2)),
                 "frontdesk": create_access_token(db.get(StaffUser, 3)),
                 "guest": create_access_token(db.get(StaffUser, 4)),
@@ -87,22 +88,24 @@ def auth(client, account="guest"):
     return {"Authorization": f"Bearer {client.tokens[account]}"}
 
 
-def test_public_guest_registration_lists_properties_and_only_creates_guest_accounts(portal_client):
+def test_public_guest_registration_needs_no_hotel_id_and_only_creates_guest_accounts(portal_client):
     client = portal_client
-    properties = client.get("/api/auth/properties")
-    assert properties.status_code == 200
-    assert properties.json() == [
-        {"id": 10, "name": "Harbor Hotel"},
-        {"id": 20, "name": "Hill Hotel"},
-    ]
+    assert client.get("/api/auth/properties").status_code == 404
+
+    selected_hotel = client.post("/api/auth/register", json={
+        "full_name": "Hotel Selector",
+        "email": "hotel.selector@example.com",
+        "phone": "+911112223332",
+        "password": PASSWORD,
+        "hotel_id": 10,
+    })
+    assert selected_hotel.status_code == 422
 
     response = client.post("/api/auth/register", json={
         "full_name": "New Customer",
         "email": "newcustomer@example.com",
         "phone": "+911112223333",
         "password": PASSWORD,
-        "hotel_id": 20,
-        "role": "super_admin",
     })
     assert response.status_code == 201, response.text
     assert response.json()["email"] == "newcustomer@example.com"
@@ -117,7 +120,7 @@ def test_public_guest_registration_lists_properties_and_only_creates_guest_accou
     })
     assert profile.status_code == 200
     assert profile.json()["role"] == "guest"
-    assert profile.json()["hotel_id"] == 20
+    assert profile.json()["hotel_id"] == 10
     assert client.get("/api/dashboard/summary", headers={
         "Authorization": f"Bearer {login.json()['access_token']}",
     }).status_code == 403
@@ -126,14 +129,49 @@ def test_public_guest_registration_lists_properties_and_only_creates_guest_accou
         activity = db.scalar(select(UserActivity).where(UserActivity.target_user_id == profile.json()["id"]))
         guest = db.scalar(select(Guest).where(Guest.account_user_id == profile.json()["id"]))
         assert activity and activity.actor_id is None
-        assert guest and guest.hotel_id == 20
+        assert guest and guest.hotel_id == 10
+
+
+def test_admin_and_staff_accounts_can_sign_in_and_the_hotel_cannot_be_duplicated(portal_client):
+    client = portal_client
+    for account, role in (("admin@example.com", "admin"), ("frontdesk", "staff")):
+        response = client.post("/api/auth/token", data={"username": account, "password": PASSWORD})
+        assert response.status_code == 200
+        profile = client.get("/api/auth/me", headers={
+            "Authorization": f"Bearer {response.json()['access_token']}",
+        })
+        assert profile.status_code == 200
+        assert profile.json()["role"] == role
+
+    second_hotel = client.post(
+        "/api/hotels",
+        headers=auth(client, "admin"),
+        json={"name": "Second Hotel", "timezone": "UTC"},
+    )
+    assert second_hotel.status_code == 409
+
+    escalation = client.post("/api/auth/register", json={
+        "full_name": "Public Admin",
+        "email": "public.admin@example.com",
+        "phone": "+911112223334",
+        "password": PASSWORD,
+        "role": "admin",
+    })
+    assert escalation.status_code == 422
+    assert client.post("/api/auth/register", json={
+        "full_name": "Public Staff",
+        "email": "public.staff@example.com",
+        "phone": "+911112223335",
+        "password": PASSWORD,
+        "role": "staff",
+    }).status_code == 422
 
 
 def test_public_guest_registration_does_not_claim_existing_guest_profiles(portal_client):
     client = portal_client
     with client.test_session() as db:
         db.add(Guest(
-            hotel_id=20,
+            hotel_id=10,
             name="Existing Booking Guest",
             phone="+911234567890",
             email="existing.guest@example.com",
@@ -145,7 +183,6 @@ def test_public_guest_registration_does_not_claim_existing_guest_profiles(portal
         "email": "existing.guest@example.com",
         "phone": "+911112223333",
         "password": PASSWORD,
-        "hotel_id": 20,
     })
     assert response.status_code == 409
     with client.test_session() as db:
@@ -160,7 +197,6 @@ def test_user_management_creates_accounts_and_blocks_admin_role_escalation(porta
         "phone": "+911111111111",
         "password": PASSWORD,
         "role": "guest",
-        "hotel_id": 10,
         "is_active": True,
     }
     created = client.post("/api/users", headers=auth(client, "manager"), json=body)
@@ -175,18 +211,71 @@ def test_user_management_creates_accounts_and_blocks_admin_role_escalation(porta
     login = client.post("/api/auth/token", data={"username": "newguest@example.com", "password": PASSWORD})
     assert login.status_code == 200
 
-    escalated = client.post("/api/users", headers=auth(client, "manager"), json={**body, "email": "admin2@example.com", "role": "hotel_admin"})
-    assert escalated.status_code == 403
-    super_escalation = client.post("/api/users", headers=auth(client, "super"), json={**body, "email": "root2@example.com", "role": "super_admin"})
-    assert super_escalation.status_code == 422
-    cross_property = client.post("/api/users", headers=auth(client, "manager"), json={**body, "email": "other@example.com", "hotel_id": 20})
-    assert cross_property.status_code == 404
+    staff = client.post("/api/users", headers=auth(client, "manager"), json={
+        **body, "email": "staff@example.com", "role": "staff",
+    })
+    admin = client.post("/api/users", headers=auth(client, "manager"), json={
+        **body, "email": "newadmin@example.com", "role": "admin",
+    })
+    assert staff.status_code == admin.status_code == 201
+    assert staff.json()["role"] == "staff"
+    assert admin.json()["role"] == "admin"
+    for account_name, role in (("staff@example.com", "staff"), ("newadmin@example.com", "admin")):
+        account_login = client.post("/api/auth/token", data={
+            "username": account_name,
+            "password": PASSWORD,
+        })
+        assert account_login.status_code == 200
+        profile = client.get("/api/auth/me", headers={
+            "Authorization": f"Bearer {account_login.json()['access_token']}",
+        })
+        assert profile.status_code == 200 and profile.json()["role"] == role
+    assert client.post("/api/users", headers=auth(client, "frontdesk"), json={
+        **body, "email": "staff.escalation@example.com", "role": "admin",
+    }).status_code == 403
+    assert client.post("/api/users", json={
+        **body, "email": "public.escalation@example.com", "role": "admin",
+    }).status_code == 401
+    assert client.post("/api/users", headers=auth(client, "manager"), json={
+        **body, "email": "property.assignment@example.com", "hotel_id": 10,
+    }).status_code == 422
     privilege_update = client.patch(
         f"/api/users/{account['id']}",
         headers=auth(client, "manager"),
-        json={"role": "hotel_admin"},
+        json={"role": "admin"},
     )
-    assert privilege_update.status_code == 403
+    assert privilege_update.status_code == 200 and privilege_update.json()["role"] == "admin"
+
+
+def test_user_management_grants_document_review_only_to_staff(portal_client):
+    client = portal_client
+    body = {
+        "full_name": "Review Staff",
+        "email": "review.staff@example.com",
+        "phone": "+911112223333",
+        "password": PASSWORD,
+        "role": "staff",
+        "is_active": True,
+        "can_review_documents": True,
+    }
+    created = client.post("/api/users", headers=auth(client, "manager"), json=body)
+    assert created.status_code == 201, created.text
+    assert created.json()["can_review_documents"] is True
+
+    invalid_guest_permission = client.post("/api/users", headers=auth(client, "manager"), json={
+        **body,
+        "email": "review.guest@example.com",
+        "role": "guest",
+    })
+    assert invalid_guest_permission.status_code == 422
+
+    updated = client.patch(
+        f"/api/users/{created.json()['id']}",
+        headers=auth(client, "manager"),
+        json={"can_review_documents": False},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["can_review_documents"] is False
 
 
 def test_customer_is_redirect_target_uses_assigned_property_and_cannot_access_staff_apis(portal_client):
@@ -208,11 +297,9 @@ def test_customer_is_redirect_target_uses_assigned_property_and_cannot_access_st
     assert client.get("/api/customer/property", headers=auth(client)).json()["description"] == "Updated property description."
     assert client.get("/api/dashboard/summary", headers=auth(client)).status_code == 403
     assert client.get("/api/guests", headers=auth(client)).status_code == 403
-    assert client.get("/api/documents/123", headers=auth(client)).status_code == 403
+    assert client.get("/api/documents/123", headers=auth(client)).status_code == 404
     assert client.get("/api/users", headers=auth(client, "frontdesk")).status_code == 403
-    assert client.get("/api/admin/system-summary", headers=auth(client, "manager")).status_code == 403
-    system = client.get("/api/admin/system-summary", headers=auth(client, "super"))
-    assert system.status_code == 200 and system.json()["properties"] == 2
+    assert client.get("/api/admin/system-summary", headers=auth(client, "admin")).status_code == 404
     profile = client.patch("/api/customer/profile", headers=auth(client), json={"full_name": "Updated Guest"})
     assert profile.status_code == 200 and profile.json()["full_name"] == "Updated Guest"
 
@@ -296,7 +383,6 @@ def test_user_filters_status_activity_and_soft_delete(portal_client, monkeypatch
         "phone": "+911111111112",
         "password": PASSWORD,
         "role": "guest",
-        "hotel_id": 10,
         "is_active": True,
     }).json()
     assert client.get("/api/users?search=inactive", headers=auth(client, "manager")).json()["items"][0]["id"] == created["id"]
@@ -336,66 +422,220 @@ def test_voice_routes_report_unavailable_instead_of_faking_a_call(portal_client)
     assert availability.status_code == 200
     assert availability.json() == {
         "fish_audio_configured": False,
-        "llm_configured": False,
+        "agent_configured": False,
         "voice_turns_available": False,
+        "execution_mode": None,
         "live_streaming_available": False,
     }
-    assert client.post("/api/customer/voice/chat", headers=auth(client), json={
-        "message": "Hello",
-        "session_id": "session-test",
-    }).status_code == 503
+    assert client.post("/api/customer/voice/session", headers=auth(client)).status_code == 503
 
 
-def test_configured_voice_turn_uses_authenticated_customer_and_returns_audio(portal_client, monkeypatch):
+def test_hosted_sessions_share_one_hotel_agent_without_sharing_user_context(portal_client, monkeypatch):
     client = portal_client
-    monkeypatch.setattr(settings, "fish_api_key", "test-provider-key")
-    monkeypatch.setattr(settings, "llm_api_key", "test-llm-key")
-
-    async def fake_transcribe(self, filename, content):
-        assert filename == "voice.webm" and content
-        return "Please send towels."
-
-    async def fake_synthesize(self, text):
-        assert text == "Towels are on the way."
-        return b"test-mp3"
-
-    async def fake_handle_message(db, hotel_id, message, session_id, language, guest_name, phone, user_id=None, guest_id=None):
-        call = Call(
-            hotel_id=hotel_id,
-            user_id=user_id,
-            guest_id=guest_id,
-            phone=phone,
-            language=language,
-            intent="housekeeping",
-            status="completed",
-            handled_by="ai",
-            summary=f"Session {session_id}: {message}",
-        )
-        db.add(call)
-        db.flush()
-        db.add_all([
-            Transcript(call_id=call.id, speaker="guest", message=message),
-            Transcript(call_id=call.id, speaker="assistant", message="Towels are on the way."),
-        ])
+    monkeypatch.setattr(settings, "fish_api_key", "fish-test-key")
+    with client.test_session() as db:
+        db.add(HotelVoiceAgent(
+            hotel_id=10,
+            fish_agent_id="harbor-agent",
+            execution_mode="pipeline",
+            asr_model="transcribe-2-pro",
+            tts_model="s3-pro",
+        ))
         db.commit()
-        return {"reply": "Towels are on the way.", "call_id": call.id, "escalated": False}
 
-    monkeypatch.setattr(customer_routes.FishAudioService, "transcribe", fake_transcribe)
-    monkeypatch.setattr(customer_routes.FishAudioService, "synthesize", fake_synthesize)
-    monkeypatch.setattr(customer_routes, "handle_message", fake_handle_message)
-    assert client.get("/api/customer/voice/availability", headers=auth(client)).json()["voice_turns_available"]
-    transcribed = client.post(
-        "/api/customer/voice/transcribe",
-        headers=auth(client),
-        files={"audio": ("voice.webm", b"webm-audio", "audio/webm")},
+    requested = []
+
+    async def fake_create_session(self, agent_id, end_user_id):
+        requested.append((agent_id, end_user_id))
+        return {
+            "session_id": f"session-{len(requested)}",
+            "expires_at": "2026-12-30T10:00:00Z",
+            "max_duration_seconds": 1800,
+            "transport": "livekit",
+            "livekit_url": "wss://livekit.example.test",
+            "token": "short-lived-session-token",
+        }
+
+    monkeypatch.setattr(FishAudioAgentService, "create_session", fake_create_session)
+    guest_one = client.post("/api/customer/voice/session", headers=auth(client))
+    guest_two = client.post("/api/customer/voice/session", headers=auth(client, "guest2"))
+
+    assert guest_one.status_code == guest_two.status_code == 200
+    assert guest_one.json()["session_id"] == "session-1"
+    assert guest_two.json()["session_id"] == "session-2"
+    assert requested == [("harbor-agent", "10:4"), ("harbor-agent", "10:5")]
+    with client.test_session() as db:
+        calls = db.scalars(select(Call).order_by(Call.id)).all()
+        assert [(call.hotel_id, call.user_id, call.provider_call_id) for call in calls] == [
+            (10, 4, "fish:session-1"),
+            (10, 5, "fish:session-2"),
+        ]
+
+    async def fake_get_session(self, session_id):
+        return {
+            "session_id": session_id,
+            "agent_id": "harbor-agent",
+            "status": "completed",
+            "duration_seconds": 62,
+            "items": [
+                {"type": "message", "role": "user", "content": "Is breakfast included?"},
+                {"type": "message", "role": "agent", "content": "Yes, breakfast is included."},
+            ],
+        }
+
+    monkeypatch.setattr(FishAudioAgentService, "get_session", fake_get_session)
+    cross_guest = client.post(
+        "/api/customer/voice/sessions/session-1/complete",
+        headers=auth(client, "guest2"),
     )
-    assert transcribed.status_code == 200 and transcribed.json()["text"] == "Please send towels."
-    chat = client.post("/api/customer/voice/chat", headers=auth(client), json={
-        "message": transcribed.json()["text"],
-        "session_id": "voice-session",
-    })
-    assert chat.status_code == 200 and chat.json()["reply"] == "Towels are on the way."
-    audio = client.post("/api/customer/voice/synthesize", headers=auth(client), json={"text": chat.json()["reply"]})
-    assert audio.status_code == 200 and audio.content == b"test-mp3"
-    calls = client.get("/api/customer/calls", headers=auth(client)).json()["items"]
-    assert len(calls) == 1 and calls[0]["transcript_available"]
+    assert cross_guest.status_code == 404
+    completed = client.post(
+        "/api/customer/voice/sessions/session-1/complete",
+        headers=auth(client),
+    )
+    assert completed.status_code == 200
+    assert completed.json()["status"] == "completed"
+    assert completed.json()["transcript_available"] is True
+    transcript = client.get(
+        f"/api/customer/calls/{completed.json()['call_id']}/transcript",
+        headers=auth(client),
+    )
+    assert [item["speaker"] for item in transcript.json()["items"]] == ["guest", "assistant"]
+
+
+def test_admin_publishes_the_single_hotel_agent(portal_client, monkeypatch):
+    client = portal_client
+    monkeypatch.setattr(settings, "fish_api_key", "fish-test-key")
+    published = []
+
+    async def fake_publish(self, agent_id, execution_mode, asr_model, tts_model, voice_id):
+        published.append((agent_id, execution_mode, asr_model, tts_model, voice_id))
+
+    async def fake_get_phone_number(self, phone_number_id):
+        return {
+            "phone_number_id": phone_number_id,
+            "phone_number": "+14155550102",
+            "agent_id": "harbor-agent",
+            "status": "active",
+        }
+
+    monkeypatch.setattr(FishAudioAgentService, "publish_configuration", fake_publish)
+    monkeypatch.setattr(FishAudioAgentService, "get_phone_number", fake_get_phone_number)
+    config = {
+        "fish_agent_id": "harbor-agent",
+        "execution_mode": "realtime",
+        "inbound_phone_number": "+14155550101",
+        "fish_phone_number_id": "harbor-line",
+        "asr_model": "transcribe-2-pro",
+        "tts_model": "s3-pro",
+        "voice_id": "harbor-voice",
+    }
+    response = client.put("/api/hotel/voice-agent", headers=auth(client, "manager"), json=config)
+    assert response.status_code == 200
+    assert response.json()["execution_mode"] == "realtime"
+    assert published == [("harbor-agent", "realtime", "transcribe-2-pro", "s3-pro", "harbor-voice")]
+
+    cross_hotel = client.put(
+        "/api/hotel/voice-agent?hotel_id=20",
+        headers=auth(client, "manager"),
+        json={**config, "fish_agent_id": "different-agent", "inbound_phone_number": "+14155550201", "fish_phone_number_id": "hill-line"},
+    )
+    assert cross_hotel.status_code == 404
+
+
+def test_hotel_cannot_bind_another_hotels_fish_phone_line(portal_client, monkeypatch):
+    client = portal_client
+    monkeypatch.setattr(settings, "fish_api_key", "fish-test-key")
+
+    async def fake_get_phone_number(self, phone_number_id):
+        return {
+            "phone_number_id": phone_number_id,
+            "phone_number": "+14155550202",
+            "agent_id": "hill-agent",
+            "status": "active",
+        }
+
+    async def should_not_publish(*args, **kwargs):
+        pytest.fail("A mismatched Fish Audio phone must not be published.")
+
+    monkeypatch.setattr(FishAudioAgentService, "get_phone_number", fake_get_phone_number)
+    monkeypatch.setattr(FishAudioAgentService, "publish_configuration", should_not_publish)
+    response = client.put(
+        "/api/hotel/voice-agent",
+        headers=auth(client, "manager"),
+        json={
+            "fish_agent_id": "harbor-agent",
+            "execution_mode": "pipeline",
+            "inbound_phone_number": "+14155550101",
+            "fish_phone_number_id": "hill-line",
+        },
+    )
+
+    assert response.status_code == 409
+    assert "not bound to this hotel's agent" in response.json()["detail"]
+
+
+def test_twilio_routes_only_by_signed_called_number(portal_client, monkeypatch):
+    client = portal_client
+    token = "test-token"
+    monkeypatch.setattr(settings, "twilio_auth_token", token)
+    monkeypatch.setattr(settings, "public_base_url", "https://hotel.example.test")
+    with client.test_session() as db:
+        db.add(HotelVoiceAgent(
+            hotel_id=10,
+            fish_agent_id="harbor-agent",
+            execution_mode="pipeline",
+            inbound_phone_number="+14155550101",
+            fish_phone_number_id="harbor-line",
+            fish_phone_number="+14155550102",
+        ))
+        db.commit()
+    values = {"CallSid": "CA-harbor-call", "From": "+14155550000", "To": "+14155550101", "hotel_id": "999"}
+    signature = RequestValidator(token).compute_signature(
+        "https://hotel.example.test/api/telephony/incoming", values
+    )
+    response = client.post(
+        "/api/telephony/incoming",
+        data=values,
+        headers={"X-Twilio-Signature": signature},
+    )
+    assert response.status_code == 200
+    assert "<Number>+14155550102</Number>" in response.text
+    assert 'action="https://hotel.example.test/api/telephony/dial-completed"' in response.text
+    with client.test_session() as db:
+        call = db.scalar(select(Call).where(Call.provider_call_id == "twilio:CA-harbor-call"))
+        assert call.hotel_id == 10
+        assert call.status == "in_progress"
+
+    completion = {
+        "CallSid": "CA-harbor-call",
+        "To": "+14155550101",
+        "DialCallStatus": "completed",
+        "DialCallDuration": "84",
+    }
+    completion_signature = RequestValidator(token).compute_signature(
+        "https://hotel.example.test/api/telephony/dial-completed", completion
+    )
+    completed = client.post(
+        "/api/telephony/dial-completed",
+        data=completion,
+        headers={"X-Twilio-Signature": completion_signature},
+    )
+    assert completed.status_code == 200
+    with client.test_session() as db:
+        call = db.scalar(select(Call).where(Call.provider_call_id == "twilio:CA-harbor-call"))
+        assert call.hotel_id == 10
+        assert call.status == "completed"
+        assert call.duration_seconds == 84
+
+    unknown_number = {"CallSid": "CA-unknown", "From": "+14155550000", "To": "+14155550999", "hotel_id": "10"}
+    unknown_signature = RequestValidator(token).compute_signature(
+        "https://hotel.example.test/api/telephony/incoming", unknown_number
+    )
+    unknown = client.post(
+        "/api/telephony/incoming",
+        data=unknown_number,
+        headers={"X-Twilio-Signature": unknown_signature},
+    )
+    assert unknown.status_code == 200
+    assert "<Dial" not in unknown.text

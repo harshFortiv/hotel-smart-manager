@@ -3,10 +3,18 @@ from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.config import settings
-from app.models import DocumentVerificationHistory, Guest, GuestDocument, Reservation, StaffUser, utcnow_naive
+from app.models import (
+    DocumentReviewAssignmentHistory,
+    DocumentVerificationHistory,
+    Guest,
+    GuestDocument,
+    Reservation,
+    StaffUser,
+    utcnow_naive,
+)
 from app.services.document_storage import DocumentStorage, encrypt_document_number
 
 DOCUMENT_FORMATS = {
@@ -48,6 +56,7 @@ def document_to_dict(document: GuestDocument) -> dict:
         "verification_notes": document.verification_notes,
         "uploaded_by": document.uploaded_by,
         "verified_by": document.verified_by,
+        "assigned_reviewer_id": document.assigned_reviewer_id,
         "uploaded_at": document.uploaded_at.isoformat(),
         "verified_at": document.verified_at.isoformat() if document.verified_at else None,
         "updated_at": document.updated_at.isoformat(),
@@ -60,6 +69,15 @@ def document_to_dict(document: GuestDocument) -> dict:
                 "created_at": event.created_at.isoformat(),
             }
             for event in sorted(document.verification_history, key=lambda row: row.created_at)
+        ],
+        "assignment_history": [
+            {
+                "previous_reviewer_id": event.previous_reviewer_id,
+                "new_reviewer_id": event.new_reviewer_id,
+                "assigned_by": event.assigned_by,
+                "created_at": event.created_at.isoformat(),
+            }
+            for event in document.assignment_history
         ],
     }
 
@@ -121,16 +139,60 @@ def upload_document(
     return document
 
 
-def find_document(db: Session, document_id: int, hotel_id: int) -> GuestDocument:
-    document = db.scalar(
-        select(GuestDocument).where(
+def find_document(
+    db: Session,
+    document_id: int,
+    hotel_id: int,
+    guest_id: int | None = None,
+) -> GuestDocument:
+    query = select(GuestDocument).options(
+        selectinload(GuestDocument.verification_history),
+        selectinload(GuestDocument.assignment_history),
+    ).where(
             GuestDocument.id == document_id,
             GuestDocument.hotel_id == hotel_id,
             GuestDocument.deleted_at.is_(None),
         )
-    )
+    if guest_id is not None:
+        query = query.where(GuestDocument.guest_id == guest_id)
+    document = db.scalar(query)
     if document is None:
         raise HTTPException(404, "Document not found.")
+    return document
+
+
+def assign_document_reviewer(
+    db: Session,
+    document: GuestDocument,
+    actor: StaffUser,
+    reviewer_id: int | None,
+) -> GuestDocument:
+    if reviewer_id is not None:
+        reviewer = db.scalar(select(StaffUser).where(
+            StaffUser.id == reviewer_id,
+            StaffUser.hotel_id == document.hotel_id,
+            StaffUser.role == "staff",
+            StaffUser.can_review_documents.is_(True),
+            StaffUser.active.is_(True),
+            StaffUser.deleted_at.is_(None),
+        ))
+        if reviewer is None:
+            raise HTTPException(422, "Choose an active Staff user with document review permission.")
+
+    previous_reviewer_id = document.assigned_reviewer_id
+    if previous_reviewer_id == reviewer_id:
+        return document
+    document.assigned_reviewer_id = reviewer_id
+    document.updated_at = utcnow_naive()
+    db.add(DocumentReviewAssignmentHistory(
+        document_id=document.id,
+        previous_reviewer_id=previous_reviewer_id,
+        new_reviewer_id=reviewer_id,
+        assigned_by=actor.id,
+        created_at=document.updated_at,
+    ))
+    db.commit()
+    db.refresh(document)
     return document
 
 

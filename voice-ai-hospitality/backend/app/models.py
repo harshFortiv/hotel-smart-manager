@@ -32,6 +32,27 @@ class Hotel(Base):
     guests = relationship("Guest", back_populates="hotel")
     service_requests = relationship("ServiceRequest", back_populates="hotel")
 
+
+class HotelVoiceAgent(Base):
+    __tablename__ = "hotel_voice_agents"
+    __table_args__ = (
+        CheckConstraint("execution_mode IN ('pipeline', 'realtime')", name="ck_hotel_voice_agents_execution_mode"),
+    )
+    hotel_id: Mapped[int] = mapped_column(
+        ForeignKey("hotels.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    fish_agent_id: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
+    execution_mode: Mapped[str] = mapped_column(String(20), nullable=False, default="pipeline")
+    inbound_phone_number: Mapped[str | None] = mapped_column(String(40), nullable=True, unique=True)
+    fish_phone_number_id: Mapped[str | None] = mapped_column(String(120), nullable=True, unique=True)
+    fish_phone_number: Mapped[str | None] = mapped_column(String(40), nullable=True, unique=True)
+    asr_model: Mapped[str] = mapped_column(String(80), nullable=False, default="transcribe-2-pro")
+    tts_model: Mapped[str] = mapped_column(String(80), nullable=False, default="s3-pro")
+    voice_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    hotel = relationship("Hotel")
+
+
 class Room(Base):
     __tablename__ = "rooms"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -76,11 +97,13 @@ class Reservation(Base):
 
 class Call(Base):
     __tablename__ = "calls"
+    __table_args__ = (Index("ix_calls_provider_call_id", "provider_call_id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     hotel_id: Mapped[int] = mapped_column(ForeignKey("hotels.id"), index=True)
     guest_id: Mapped[int | None] = mapped_column(ForeignKey("guests.id"), nullable=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True, index=True)
     provider_call_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    fish_agent_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
     language: Mapped[str] = mapped_column(String(30), default="unknown")
     intent: Mapped[str] = mapped_column(String(80), default="unknown")
@@ -127,7 +150,7 @@ class StaffUser(Base):
     __tablename__ = "staff_users"
     __table_args__ = (
         CheckConstraint(
-            "role IN ('super_admin', 'hotel_admin', 'receptionist', 'document_reviewer', 'guest')",
+            "role IN ('admin', 'staff', 'guest')",
             name="ck_staff_users_role",
         ),
     )
@@ -140,6 +163,7 @@ class StaffUser(Base):
     role: Mapped[str] = mapped_column(String(32), nullable=False)
     hotel_id: Mapped[int | None] = mapped_column(ForeignKey("hotels.id"), nullable=True, index=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    can_review_documents: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, onupdate=utcnow_naive, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -265,6 +289,7 @@ class GuestDocument(Base):
     verification_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     uploaded_by: Mapped[int] = mapped_column(ForeignKey("staff_users.id"), nullable=False)
     verified_by: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True)
+    assigned_reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True, index=True)
     uploaded_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, nullable=False)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, onupdate=utcnow_naive, nullable=False)
@@ -273,6 +298,12 @@ class GuestDocument(Base):
     guest = relationship("Guest", back_populates="documents")
     reservation = relationship("Reservation")
     verification_history = relationship("DocumentVerificationHistory", back_populates="document", cascade="all, delete-orphan")
+    assignment_history = relationship(
+        "DocumentReviewAssignmentHistory",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        order_by="DocumentReviewAssignmentHistory.created_at",
+    )
 
 
 class DocumentVerificationHistory(Base):
@@ -285,3 +316,18 @@ class DocumentVerificationHistory(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, nullable=False)
     document = relationship("GuestDocument", back_populates="verification_history")
+
+
+class DocumentReviewAssignmentHistory(Base):
+    __tablename__ = "document_review_assignment_history"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_id: Mapped[int] = mapped_column(
+        ForeignKey("guest_documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    previous_reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True)
+    new_reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True)
+    assigned_by: Mapped[int] = mapped_column(ForeignKey("staff_users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, nullable=False)
+    document = relationship("GuestDocument", back_populates="assignment_history")

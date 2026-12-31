@@ -4,7 +4,8 @@ export type PortalUser = {
   full_name: string;
   email: string | null;
   phone: string | null;
-  role: string;
+  role: 'admin' | 'staff' | 'guest';
+  can_review_documents: boolean;
   hotel_id: number | null;
 };
 

@@ -8,19 +8,15 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import (
-    CallbackRequest,
-    Call,
     Guest,
-    GuestDocument,
-    Reservation,
-    ServiceRequest,
+    Hotel,
     StaffUser,
     UserActivity,
     utcnow_naive,
 )
 from app.security import hash_password
 
-MANAGEABLE_ROLES = {"hotel_admin", "receptionist", "document_reviewer", "guest"}
+MANAGEABLE_ROLES = {"admin", "staff", "guest"}
 
 
 def log_user_activity(
@@ -47,6 +43,7 @@ def user_to_dict(user: StaffUser) -> dict:
         "phone": user.phone,
         "username": user.username,
         "role": user.role,
+        "can_review_documents": user.can_review_documents,
         "hotel_id": user.hotel_id,
         "is_active": user.active,
         "created_at": user.created_at.isoformat(),
@@ -64,7 +61,7 @@ def list_users(
     offset: int,
     limit: int,
 ) -> list[StaffUser]:
-    query = select(StaffUser).where(StaffUser.deleted_at.is_(None), StaffUser.role != "super_admin")
+    query = select(StaffUser).where(StaffUser.deleted_at.is_(None))
     if hotel_id is not None:
         query = query.where(StaffUser.hotel_id == hotel_id)
     if role:
@@ -83,17 +80,15 @@ def list_users(
 
 
 def _ensure_manageable(actor: StaffUser, target: StaffUser | None, hotel_id: int) -> None:
-    if actor.role == "hotel_admin" and hotel_id != actor.hotel_id:
-        raise HTTPException(404, "Property not found.")
+    if actor.role != "admin":
+        raise HTTPException(403, "Admin access is required to manage accounts.")
+    if hotel_id != actor.hotel_id:
+        raise HTTPException(404, "User not found.")
     if target is not None:
-        if target.role == "super_admin":
-            raise HTTPException(403, "Super Admin accounts cannot be managed from User Management.")
-        if actor.id == target.id and actor.role != "super_admin":
-            raise HTTPException(403, "You cannot change your own account permissions.")
-        if actor.role == "hotel_admin" and target.hotel_id != actor.hotel_id:
+        if target.hotel_id != actor.hotel_id:
             raise HTTPException(404, "User not found.")
-        if actor.role == "hotel_admin" and target.role == "hotel_admin":
-            raise HTTPException(403, "Hotel Admin accounts can only be managed by a Super Admin.")
+        if actor.id == target.id:
+            raise HTTPException(403, "You cannot change your own account permissions.")
 
 
 def create_user(db: Session, actor: StaffUser | None, data: dict, hotel_id: int) -> StaffUser:
@@ -102,8 +97,8 @@ def create_user(db: Session, actor: StaffUser | None, data: dict, hotel_id: int)
         raise HTTPException(422, "This role cannot be assigned through User Management.")
     if actor is None and role != "guest":
         raise HTTPException(403, "Public registration is limited to guest accounts.")
-    if actor and actor.role == "hotel_admin" and role == "hotel_admin":
-        raise HTTPException(403, "Hotel Admin accounts can only be created by a Super Admin.")
+    if data.get("can_review_documents", False) and role != "staff":
+        raise HTTPException(422, "Document review permission can only be granted to Staff accounts.")
     if actor:
         _ensure_manageable(actor, None, hotel_id)
     email = data["email"].strip().lower()
@@ -119,6 +114,7 @@ def create_user(db: Session, actor: StaffUser | None, data: dict, hotel_id: int)
         role=role,
         hotel_id=hotel_id,
         active=data.get("is_active", True),
+        can_review_documents=data.get("can_review_documents", False),
     )
     try:
         db.add(user)
@@ -152,7 +148,11 @@ def create_user(db: Session, actor: StaffUser | None, data: dict, hotel_id: int)
     return user
 
 
-def register_guest(db: Session, data: dict, hotel_id: int) -> StaffUser:
+def register_guest(db: Session, data: dict) -> StaffUser:
+    hotel_ids = db.scalars(select(Hotel.id).order_by(Hotel.id).limit(2)).all()
+    if len(hotel_ids) != 1:
+        raise HTTPException(503, "The hotel's account is not configured for guest registration.")
+    hotel_id = hotel_ids[0]
     email = data["email"].strip().lower()
     existing_guest = db.scalar(select(Guest.id).where(
         Guest.hotel_id == hotel_id,
@@ -167,28 +167,20 @@ def register_guest(db: Session, data: dict, hotel_id: int) -> StaffUser:
 
 
 def update_user(db: Session, actor: StaffUser, target: StaffUser, changes: dict) -> StaffUser:
-    hotel_id = changes.get("hotel_id", target.hotel_id)
+    hotel_id = target.hotel_id
     if hotel_id is None:
-        raise HTTPException(422, "A property assignment is required.")
-    if any(field in changes and changes[field] is None for field in ("full_name", "email", "phone", "password", "role", "hotel_id", "is_active")):
+        raise HTTPException(409, "This account is not assigned to the hotel.")
+    if any(field in changes and changes[field] is None for field in ("full_name", "email", "phone", "password", "role", "is_active")):
         raise HTTPException(422, "Account fields cannot be set to null.")
+    if "can_review_documents" in changes and changes["can_review_documents"] is None:
+        raise HTTPException(422, "Document review permission cannot be null.")
     _ensure_manageable(actor, target, hotel_id)
     if "role" in changes and changes["role"] not in MANAGEABLE_ROLES:
         raise HTTPException(422, "This role cannot be assigned through User Management.")
-    if actor.role == "hotel_admin" and changes.get("role") == "hotel_admin":
-        raise HTTPException(403, "Hotel Admin accounts can only be assigned by a Super Admin.")
-    if hotel_id != target.hotel_id and (target.role == "guest" or changes.get("role") == "guest"):
-        guest_profile = db.scalar(select(Guest).where(Guest.account_user_id == target.id))
-        if guest_profile:
-            has_history = any((
-                db.scalar(select(Reservation.id).where(Reservation.guest_id == guest_profile.id).limit(1)),
-                db.scalar(select(GuestDocument.id).where(GuestDocument.guest_id == guest_profile.id).limit(1)),
-                db.scalar(select(ServiceRequest.id).where(ServiceRequest.user_id == target.id).limit(1)),
-                db.scalar(select(Call.id).where(Call.user_id == target.id).limit(1)),
-                db.scalar(select(CallbackRequest.id).where(CallbackRequest.user_id == target.id).limit(1)),
-            ))
-            if has_history:
-                raise HTTPException(409, "A customer with requests, calls, reservations, or documents cannot be reassigned to another property.")
+    target_role = changes.get("role", target.role)
+    can_review_documents = changes.get("can_review_documents", target.can_review_documents)
+    if can_review_documents and target_role != "staff":
+        raise HTTPException(422, "Document review permission can only be granted to Staff accounts.")
     if "email" in changes:
         email = changes["email"].strip().lower()
         duplicate = db.scalar(select(StaffUser.id).where(StaffUser.email == email, StaffUser.id != target.id))
@@ -196,7 +188,7 @@ def update_user(db: Session, actor: StaffUser, target: StaffUser, changes: dict)
             raise HTTPException(409, "An account with this email already exists.")
         changes["email"] = email
     previous_role = target.role
-    for field in ("full_name", "email", "phone", "hotel_id", "is_active"):
+    for field in ("full_name", "email", "phone", "is_active"):
         key = "active" if field == "is_active" else field
         if field in changes:
             setattr(target, key, changes[field])
@@ -204,6 +196,10 @@ def update_user(db: Session, actor: StaffUser, target: StaffUser, changes: dict)
         target.password_hash = hash_password(changes["password"])
     if "role" in changes:
         target.role = changes["role"]
+    if "can_review_documents" in changes:
+        target.can_review_documents = changes["can_review_documents"]
+    elif "role" in changes and target.role != "staff":
+        target.can_review_documents = False
     if target.role == "guest":
         if not target.email or not target.phone or not target.full_name:
             raise HTTPException(422, "Customer accounts require a full name, email address, and phone number.")

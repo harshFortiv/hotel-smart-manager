@@ -18,13 +18,11 @@ from app.services.user_service import (
 router = APIRouter(
     prefix="/api",
     tags=["user management"],
-    dependencies=[Depends(require_roles("super_admin", "hotel_admin"))],
+    dependencies=[Depends(require_roles("admin"))],
 )
 
 
-def _hotel_scope(actor: StaffUser, requested_hotel_id: int | None) -> int | None:
-    if actor.role == "super_admin":
-        return requested_hotel_id
+def _hotel_scope(actor: StaffUser, requested_hotel_id: int | None) -> int:
     return scoped_hotel_id(actor, requested_hotel_id)
 
 
@@ -47,7 +45,7 @@ def users(
     hotel_id = _hotel_scope(actor, hotel_id)
     if hotel_id is not None:
         _require_hotel(db, hotel_id)
-    if role and role not in {"hotel_admin", "receptionist", "document_reviewer", "guest"}:
+    if role and role not in {"admin", "staff", "guest"}:
         raise HTTPException(422, "Unsupported user role filter.")
     rows = list_users(db, hotel_id, role, active, search, offset, limit)
     return {"items": [user_to_dict(item) for item in rows], "offset": offset, "limit": limit}
@@ -59,9 +57,7 @@ def create_account(
     actor: StaffUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    hotel_id = _hotel_scope(actor, payload.hotel_id)
-    if hotel_id is None:
-        raise HTTPException(422, "Select a property for this account.")
+    hotel_id = scoped_hotel_id(actor)
     _require_hotel(db, hotel_id)
     return user_to_dict(create_user(db, actor, payload.model_dump(), hotel_id))
 
@@ -80,8 +76,6 @@ def edit_account(
     if target is None:
         raise HTTPException(404, "User not found.")
     changes = payload.model_dump(exclude_unset=True)
-    if "hotel_id" in changes and changes["hotel_id"] is not None:
-        _require_hotel(db, changes["hotel_id"])
     return user_to_dict(update_user(db, actor, target, changes))
 
 
@@ -112,14 +106,10 @@ def user_activity(
     ))
     if target is None:
         raise HTTPException(404, "User not found.")
-    hotel_id = target.hotel_id or 0
-    if target.role == "super_admin":
-        raise HTTPException(403, "Super Admin activity is restricted.")
-    if actor.role == "hotel_admin":
-        if hotel_id != actor.hotel_id or target.role == "hotel_admin":
-            raise HTTPException(404, "User not found.")
-        if actor.id == target.id:
-            raise HTTPException(403, "You cannot view your own administrative audit record here.")
+    if target.hotel_id != actor.hotel_id:
+        raise HTTPException(404, "User not found.")
+    if actor.id == target.id:
+        raise HTTPException(403, "You cannot view your own administrative audit record here.")
     rows = get_user_activity(db, target)
     return [{
         "action": row.action,

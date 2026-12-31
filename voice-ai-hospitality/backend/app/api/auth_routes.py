@@ -4,7 +4,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Hotel, StaffUser, UserActivity
+from app.models import StaffUser, UserActivity
 from app.schemas import GuestRegistration
 from app.security import create_access_token, get_current_user, verify_password
 from app.services.user_service import register_guest
@@ -12,19 +12,9 @@ from app.services.user_service import register_guest
 router = APIRouter(prefix="/api/auth", tags=["authentication"])
 
 
-@router.get("/properties")
-def registration_properties(db: Session = Depends(get_db)):
-    return [
-        {"id": hotel.id, "name": hotel.name}
-        for hotel in db.scalars(select(Hotel).order_by(Hotel.name)).all()
-    ]
-
-
 @router.post("/register", status_code=201)
 def register(payload: GuestRegistration, db: Session = Depends(get_db)):
-    if db.get(Hotel, payload.hotel_id) is None:
-        raise HTTPException(404, "Property not found.")
-    user = register_guest(db, payload.model_dump(), payload.hotel_id)
+    user = register_guest(db, payload.model_dump())
     return {"id": user.id, "full_name": user.full_name, "email": user.email}
 
 
@@ -56,5 +46,6 @@ def current_user(user: StaffUser = Depends(get_current_user)):
         "email": user.email,
         "phone": user.phone,
         "role": user.role,
+        "can_review_documents": user.can_review_documents,
         "hotel_id": user.hotel_id,
     }

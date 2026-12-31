@@ -1,4 +1,5 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { AgentSession, type SessionToken } from '@fishaudio/agent-client';
 import {
   AlertTriangle, Bot, Building2, CalendarDays, CheckCircle2, ClipboardList,
   Headphones, LayoutDashboard, PhoneCall, RefreshCw, Send, Users, UserCog,
@@ -9,7 +10,6 @@ import CustomerHome from './CustomerHome';
 import UserManagement from './UserManagement';
 import ServiceRequests from './ServiceRequests';
 import PropertyDetails from './PropertyDetails';
-import SystemAnalytics from './SystemAnalytics';
 import { PortalUser, Property } from './portalTypes';
 
 type Summary = { calls_today: number; reservations: number; guests: number; open_escalations: number; open_service_requests: number; open_callback_requests: number };
@@ -28,13 +28,12 @@ type Call = {
 type User = PortalUser;
 type Hotel = { id: number; name: string };
 type RegistrationResult = { id: number; full_name: string; email: string };
-type Tab = 'Overview' | 'Reservations' | 'Calls' | 'Escalations' | 'Guest Documents' | 'AI Playground' | 'Service Requests' | 'User Management' | 'Property Profile' | 'System Analytics';
+type Tab = 'Overview' | 'Reservations' | 'Calls' | 'Escalations' | 'Guest Documents' | 'AI Playground' | 'Service Requests' | 'User Management' | 'Property Profile';
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [hotel, setHotel] = useState<Hotel | null>(null);
   const [hotelProfile, setHotelProfile] = useState<Property | null>(null);
-  const [hotels, setHotels] = useState<Hotel[]>([]);
   const [loginError, setLoginError] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -44,9 +43,6 @@ export default function App() {
   const [registrationPhone, setRegistrationPhone] = useState('');
   const [registrationPassword, setRegistrationPassword] = useState('');
   const [registrationConfirmation, setRegistrationConfirmation] = useState('');
-  const [registrationHotelId, setRegistrationHotelId] = useState('');
-  const [registrationHotels, setRegistrationHotels] = useState<Hotel[]>([]);
-  const [registrationLoading, setRegistrationLoading] = useState(false);
   const [registrationBusy, setRegistrationBusy] = useState(false);
   const [registrationError, setRegistrationError] = useState('');
   const [registrationSuccess, setRegistrationSuccess] = useState('');
@@ -62,6 +58,17 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const agentSession = useRef<AgentSession | null>(null);
+
+  useEffect(() => {
+    void agentSession.current?.end();
+    agentSession.current = null;
+    setAnswer('');
+  }, [hotel?.id]);
+
+  useEffect(() => () => {
+    void agentSession.current?.end();
+  }, []);
 
   const loadUser = useCallback(async () => {
     const current = await get<User>('/api/auth/me');
@@ -73,20 +80,9 @@ export default function App() {
       setHotel(currentHotel);
       setHotelProfile(currentHotel);
     } else {
-      const availableHotels = await get<Hotel[]>('/api/hotels');
-      setHotels(availableHotels);
-      const selectedId = Number(sessionStorage.getItem('active_hotel_id'));
-      const selected = availableHotels.find((item) => item.id === selectedId) || availableHotels[0];
-      if (selected) {
-        setHotelId(selected.id);
-        setHotel(selected);
-        const profile = await get<Property>('/api/hotel');
-        setHotelProfile(profile);
-        sessionStorage.setItem('active_hotel_id', String(selected.id));
-      } else {
-        setHotel(null);
-        setHotelProfile(null);
-      }
+      setHotelId(null);
+      setHotel(null);
+      setHotelProfile(null);
     }
 
     setUser(current);
@@ -121,24 +117,6 @@ export default function App() {
       setLoginError(errorMessage(reason));
     });
   }, [loadUser]);
-
-  useEffect(() => {
-    if (!registrationOpen) return;
-    let cancelled = false;
-    setRegistrationLoading(true);
-    setRegistrationError('');
-    get<Hotel[]>('/api/auth/properties')
-      .then((items) => {
-        if (!cancelled) setRegistrationHotels(items);
-      })
-      .catch((reason: unknown) => {
-        if (!cancelled) setRegistrationError(errorMessage(reason));
-      })
-      .finally(() => {
-        if (!cancelled) setRegistrationLoading(false);
-      });
-    return () => { cancelled = true; };
-  }, [registrationOpen]);
 
   useEffect(() => {
     if (!user || !hotel || user.role === 'guest') return;
@@ -179,7 +157,6 @@ export default function App() {
         email: registrationEmail.trim().toLowerCase(),
         phone: registrationPhone.trim(),
         password: registrationPassword,
-        hotel_id: Number(registrationHotelId),
       });
       setUsername(created.email);
       setPassword('');
@@ -210,29 +187,39 @@ export default function App() {
   }
 
   function logout() {
+    void agentSession.current?.end();
+    agentSession.current = null;
     setToken(null);
     setHotelId(null);
     setUser(null);
     setHotel(null);
     setHotelProfile(null);
     setSummary(undefined);
-    sessionStorage.removeItem('active_hotel_id');
   }
 
   async function sendMessage() {
     if (!message.trim()) return;
+    const text = message.trim();
     setBusy(true);
-    setAnswer('');
     setError('');
     try {
-      const result = await post<{ reply: string; escalated: boolean }>('/api/chat', {
-        message: message.trim(),
-        session_id: crypto.randomUUID(),
-        language: 'auto',
-        hotel_id: hotel?.id,
-      });
-      setAnswer(result.reply + (result.escalated ? ' (Escalation created)' : ''));
-      await refresh();
+      let session = agentSession.current;
+      if (!session || session.status === 'ended') {
+        const sessionToken = await post<SessionToken>('/api/voice/session', {});
+        session = await AgentSession.start({ sessionToken, microphone: false });
+        const sessionId = session.sessionId;
+        session.on('message', ({ role, text: response }) => {
+          if (role === 'agent') setAnswer((current) => `${current}${current ? '\n' : ''}${response}`);
+        });
+        session.once('disconnect', () => {
+          void post(`/api/voice/sessions/${sessionId}/complete`, {})
+            .catch((reason: unknown) => setError(errorMessage(reason)));
+        });
+        session.on('error', (reason) => setError(reason.message));
+        agentSession.current = session;
+      }
+      session.sendUserMessage(text);
+      setMessage('');
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -249,26 +236,13 @@ export default function App() {
     }
   }
 
-  async function selectHotel(id: number) {
-    const selected = hotels.find((item) => item.id === id);
-    if (!selected) return;
-    setHotelId(selected.id);
-    setHotel(selected);
-    try {
-      setHotelProfile(await get<Property>('/api/hotel'));
-    } catch (reason) {
-      setError(errorMessage(reason));
-    }
-    sessionStorage.setItem('active_hotel_id', String(selected.id));
-  }
-
   if (!user) {
     return (
       <div className="login-shell">
         <form className="login-card" onSubmit={registrationOpen ? registerGuest : login}>
           <div className="brand-icon"><Bot size={22}/></div>
           <h1>{registrationOpen ? 'Create your StayVoice account' : 'Sign in to StayVoice'}</h1>
-          <p>{registrationOpen ? 'Create a guest account to access your selected property services.' : 'Sign in to access your property services and StayVoice account.'}</p>
+          <p>{registrationOpen ? 'Create a guest account to access our hotel services.' : 'Sign in to access hotel services and your StayVoice account.'}</p>
           {loginError && <div className="error" role="alert">{loginError}</div>}
           {registrationSuccess && <div className="registration-success" role="status">{registrationSuccess}</div>}
           {registrationOpen ? (
@@ -277,13 +251,9 @@ export default function App() {
               <label>Full name<input autoComplete="name" value={registrationName} onChange={(event) => setRegistrationName(event.target.value)} maxLength={180} required/></label>
               <label>Email address<input type="email" autoComplete="email" value={registrationEmail} onChange={(event) => setRegistrationEmail(event.target.value)} maxLength={180} required/></label>
               <label>Phone number<input type="tel" autoComplete="tel" value={registrationPhone} onChange={(event) => setRegistrationPhone(event.target.value)} minLength={5} maxLength={40} required/></label>
-              <label>Property<select value={registrationHotelId} onChange={(event) => setRegistrationHotelId(event.target.value)} required disabled={registrationLoading || registrationHotels.length === 0}>
-                <option value="" disabled>{registrationLoading ? 'Loading properties…' : registrationHotels.length ? 'Select a property' : 'No properties available'}</option>
-                {registrationHotels.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select></label>
               <label>Password<input type="password" autoComplete="new-password" value={registrationPassword} onChange={(event) => setRegistrationPassword(event.target.value)} minLength={12} maxLength={128} required/></label>
               <label>Confirm password<input type="password" autoComplete="new-password" value={registrationConfirmation} onChange={(event) => setRegistrationConfirmation(event.target.value)} minLength={12} maxLength={128} required/></label>
-              <button className="primary-btn" type="submit" disabled={registrationBusy || registrationLoading || registrationHotels.length === 0}>
+              <button className="primary-btn" type="submit" disabled={registrationBusy}>
                 {registrationBusy ? 'Creating account…' : 'Create account'}
               </button>
               <button className="login-link" type="button" onClick={() => { setRegistrationOpen(false); setRegistrationError(''); }}>Already have an account? Sign in</button>
@@ -309,22 +279,15 @@ export default function App() {
     ['Overview', LayoutDashboard], ['Reservations', CalendarDays], ['Calls', PhoneCall],
     ['Escalations', AlertTriangle], ['Guest Documents', Users], ['AI Playground', Bot],
   ];
-  if (['super_admin', 'hotel_admin', 'receptionist'].includes(user.role)) nav.push(['Service Requests', ClipboardList]);
-  if (['super_admin', 'hotel_admin'].includes(user.role)) nav.push(['User Management', UserCog]);
-  if (['super_admin', 'hotel_admin'].includes(user.role)) nav.push(['Property Profile', Building2]);
-  if (user.role === 'super_admin') nav.push(['System Analytics', Building2]);
+  if (['admin', 'staff'].includes(user.role)) nav.push(['Service Requests', ClipboardList]);
+  if (user.role === 'admin') nav.push(['User Management', UserCog]);
+  if (user.role === 'admin') nav.push(['Property Profile', Building2]);
 
   return (
     <div className="shell">
       <aside className="sidebar">
         <div className="brand"><div className="brand-icon"><Bot size={22}/></div><div><b>StayVoice</b><small>Hospitality AI</small></div></div>
-        {user.role === 'super_admin' && hotels.length > 0 ? (
-          <label className="hotel hotel-picker">HOTEL
-            <select value={hotel?.id || ''} onChange={(event) => void selectHotel(Number(event.target.value))}>
-              {hotels.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
-            </select>
-          </label>
-        ) : <div className="hotel"><span className="dot"/>{hotel?.name || 'No hotel selected'}</div>}
+        <div className="hotel"><span className="dot"/>{hotel?.name || 'Hotel setup required'}</div>
         <div className="nav-label">WORKSPACE</div>
         {nav.map(([name, Icon]) => (
           <button key={name} className={`nav ${tab === name ? 'active' : ''}`} onClick={() => setTab(name)}>
@@ -349,13 +312,13 @@ export default function App() {
           </div>
         </header>
         {error && <div className="error" role="alert">{error}</div>}
-        {!hotel && user.role === 'super_admin' && <form className="panel hotel-create" onSubmit={createHotel}>
-          <h3>Create a hotel</h3><p className="muted">Set up a hotel before adding its staff and guest records.</p>
+        {!hotel && user.role === 'admin' && <form className="panel hotel-create" onSubmit={createHotel}>
+          <h3>Set up the hotel</h3><p className="muted">Configure the single hotel before adding its staff and guest records.</p>
           <label>Hotel name<input value={hotelName} onChange={(event) => setHotelName(event.target.value)} maxLength={180} required/></label>
           <label>Timezone<input value={hotelTimezone} onChange={(event) => setHotelTimezone(event.target.value)} maxLength={80} placeholder="e.g. Europe/London" required/></label>
           <button className="primary-btn" type="submit">Create hotel</button>
         </form>}
-        {!hotel && user.role !== 'super_admin' && <div className="empty">No hotel is assigned to this account. Ask a Super Admin to assign a hotel.</div>}
+        {!hotel && user.role !== 'admin' && <div className="empty">No hotel is assigned to this account. Ask an Admin for assistance.</div>}
         {hotel && tab === 'Overview' && <>
           <div className="welcome">
             <div><div className="eyebrow light">VOICE AI CONTROL CENTER</div><h2>Hotel operations</h2>
@@ -411,26 +374,25 @@ export default function App() {
         </section>}
         {hotel && tab === 'Guest Documents' && <GuestDocuments user={user}/>}
         {hotel && tab === 'Service Requests' && <ServiceRequests hotelId={hotel.id}/>}
-        {hotel && tab === 'User Management' && <UserManagement actorRole={user.role} currentUserId={user.id} hotelId={hotel.id} hotelName={hotel.name}/>}
+        {hotel && tab === 'User Management' && <UserManagement currentUserId={user.id}/>}
         {hotel && tab === 'Property Profile' && hotelProfile && <PropertyDetails
           property={hotelProfile}
-          canEdit={user.role === 'super_admin' || user.role === 'hotel_admin'}
+          canEdit={user.role === 'admin'}
           onUpdated={(updated) => { setHotelProfile(updated); setHotel({ id: updated.id, name: updated.name }); }}
         />}
-        {tab === 'System Analytics' && user.role === 'super_admin' && <SystemAnalytics/>}
         {hotel && tab === 'AI Playground' && <div className="playground">
           <section className="panel"><div className="panel-head"><div><h3><Bot size={18}/> Test the hotel receptionist</h3>
-            <p>Submit a message to the configured LLM-backed conversation service.</p></div></div>
+            <p>Chat with this hotel's published Fish Audio voice agent.</p></div></div>
             {answer && <div className="chat-bubble ai response">{answer}</div>}
             <div className="composer"><input value={message} onChange={(event) => setMessage(event.target.value)}
               onKeyDown={(event) => { if (event.key === 'Enter') void sendMessage(); }}
               placeholder="Ask a question..." aria-label="Message"/>
               <button onClick={() => void sendMessage()} disabled={busy || !message.trim()}><Send size={16}/>{busy ? 'Sending' : 'Send'}</button>
-            </div><p className="hint">If provider credentials are missing, the API returns a configuration error; no simulated answer is used.</p>
+            </div><p className="hint">Messages are sent directly to the hosted Fish Audio agent. No separate LLM request is made.</p>
           </section>
           <section className="panel"><h3>Voice configuration</h3><p className="muted">Set credentials in backend environment configuration.</p>
-            <div className="config-row"><span>Speech recognition</span><b>Fish Audio ASR</b></div>
-            <div className="config-row"><span>Speech synthesis</span><b>Fish Audio TTS</b></div>
+            <div className="config-row"><span>Conversation engine</span><b>Fish Audio hosted agent</b></div>
+            <div className="config-row"><span>Speech recognition / synthesis</span><b>Fish Audio ASR / TTS</b></div>
             <div className="config-row"><span>Language mode</span><b>Multilingual</b></div>
             <div className="config-row"><span>Credentials</span><b>Server-side only</b></div>
           </section>

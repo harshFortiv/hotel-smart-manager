@@ -18,11 +18,11 @@ from app.services.customer_service import (
     update_callback,
     update_service_request,
 )
-from app.services.document_storage import DocumentStorage
+from app.services.document_storage import DocumentStorage, InvalidStorageKey, StorageObjectNotFound
 
 router = APIRouter(prefix="/api", tags=["guest requests"])
 storage = DocumentStorage()
-staff_request_roles = require_roles("super_admin", "hotel_admin", "receptionist")
+staff_request_roles = require_roles("admin", "staff")
 
 
 @router.get("/property-staff")
@@ -36,9 +36,21 @@ def property_staff(
         StaffUser.hotel_id == tenant_id,
         StaffUser.active.is_(True),
         StaffUser.deleted_at.is_(None),
-        StaffUser.role.in_(("hotel_admin", "receptionist")),
+        StaffUser.role.in_(("admin", "staff")),
     ).order_by(StaffUser.full_name, StaffUser.username)).all()
-    return [{"id": row.id, "full_name": row.full_name or row.username, "role": row.role} for row in rows]
+    return [{
+        "id": row.id,
+        "full_name": row.full_name or row.username,
+        "role": row.role,
+        "can_review_documents": row.can_review_documents,
+    } for row in rows]
+
+
+def _read_stored_file(key: str) -> bytes:
+    try:
+        return storage.read(key)
+    except (InvalidStorageKey, StorageObjectNotFound) as exc:
+        raise HTTPException(404, "Request attachment not found.") from exc
 
 
 @router.get("/service-requests")
@@ -99,7 +111,7 @@ def download_request_attachment(
     if not request.attachment_key:
         raise HTTPException(404, "Request attachment not found.")
     return Response(
-        storage.read(request.attachment_key),
+        _read_stored_file(request.attachment_key),
         media_type=request.attachment_mime_type or "application/octet-stream",
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(request.attachment_name or 'attachment')}",

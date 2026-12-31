@@ -4,7 +4,10 @@ set -eu
 while true; do
     backup="/backups/voiceai-$(date -u +%Y%m%dT%H%M%SZ).dump"
     if ! PGPASSWORD="$POSTGRES_PASSWORD" pg_dump \
-        --host=db --username=voiceai --dbname=voiceai --format=custom --file="$backup"; then
+        --host="${DB_HOST:-db}" \
+        --username="${POSTGRES_USER:-voiceai}" \
+        --dbname="${POSTGRES_DB:-voiceai}" \
+        --format=custom --file="$backup"; then
         echo "Database backup failed." >&2
         exit 1
     fi

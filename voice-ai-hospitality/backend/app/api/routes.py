@@ -4,17 +4,19 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from fastapi.responses import Response
 import httpx
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import CallbackRequest, Call, Escalation, Guest, Hotel, KnowledgeDocument, Reservation, Room, ServiceRequest, StaffUser
-from app.schemas import ChatRequest, EscalationCreate, EscalationUpdate, GuestCreate, HotelCreate, HotelProfileUpdate, KnowledgeCreate, ReservationCreate
+from app.models import CallbackRequest, Call, Escalation, Guest, Hotel, HotelVoiceAgent, KnowledgeDocument, Reservation, Room, ServiceRequest, StaffUser
+from app.schemas import EscalationCreate, EscalationUpdate, GuestCreate, HotelCreate, HotelProfileUpdate, HotelVoiceAgentUpdate, KnowledgeCreate, ReservationCreate
 from app.security import get_current_user, require_roles, require_staff, scoped_hotel_id
 from app.services.fish_audio import FishAudioNotConfigured, FishAudioService
-from app.services.llm_service import LLMNotConfigured
-from app.services.orchestrator import handle_message
+from app.services.fish_audio_agents import FishAudioAgentError, FishAudioAgentService
 from app.services.reservation_service import BookingError, available_rooms, create_reservation
 from app.services.property_service import property_to_dict
+from app.services.voice_agent_configuration import resolve_hotel_voice_agent, voice_agent_to_dict
+from app.services.voice_call_service import complete_hosted_call, create_hosted_call
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_staff)])
 
@@ -25,21 +27,18 @@ def create_hotel(
     user: StaffUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if user.role != "super_admin":
-        raise HTTPException(403, "Only Super Admin can create hotels.")
+    if user.role != "admin":
+        raise HTTPException(403, "Only Admin can configure the hotel.")
+    if db.scalar(select(Hotel.id).limit(1)) is not None:
+        raise HTTPException(409, "This application supports one hotel only.")
     hotel = Hotel(name=payload.name.strip(), timezone=payload.timezone.strip())
     db.add(hotel)
+    db.flush()
+    for account in db.scalars(select(StaffUser).where(StaffUser.hotel_id.is_(None))).all():
+        account.hotel_id = hotel.id
     db.commit()
     db.refresh(hotel)
     return property_to_dict(db, hotel)
-
-
-@router.get("/hotels")
-def list_hotels(user: StaffUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role != "super_admin":
-        raise HTTPException(403, "Only Super Admin can list hotels.")
-    return [{"id": hotel.id, "name": hotel.name, "timezone": hotel.timezone}
-            for hotel in db.scalars(select(Hotel).order_by(Hotel.name)).all()]
 
 
 @router.get("/hotel")
@@ -59,7 +58,7 @@ def current_hotel(
 def update_current_hotel(
     payload: HotelProfileUpdate,
     hotel_id: int | None = None,
-    user: StaffUser = Depends(require_roles("super_admin", "hotel_admin")),
+    user: StaffUser = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     tenant_id = scoped_hotel_id(user, hotel_id)
@@ -71,6 +70,134 @@ def update_current_hotel(
     db.commit()
     db.refresh(hotel)
     return property_to_dict(db, hotel)
+
+
+@router.get("/hotel/voice-agent")
+def current_hotel_voice_agent(
+    hotel_id: int | None = None,
+    user: StaffUser = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    tenant_id = scoped_hotel_id(user, hotel_id)
+    config = resolve_hotel_voice_agent(db, tenant_id)
+    if config is None:
+        raise HTTPException(404, "Fish Audio agent is not configured for this hotel.")
+    return voice_agent_to_dict(config)
+
+
+@router.put("/hotel/voice-agent")
+async def update_current_hotel_voice_agent(
+    payload: HotelVoiceAgentUpdate,
+    hotel_id: int | None = None,
+    user: StaffUser = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    tenant_id = scoped_hotel_id(user, hotel_id)
+    if db.get(Hotel, tenant_id) is None:
+        raise HTTPException(404, "Hotel not found.")
+    duplicate_agent = db.scalar(
+        select(HotelVoiceAgent.hotel_id).where(
+            HotelVoiceAgent.fish_agent_id == payload.fish_agent_id,
+            HotelVoiceAgent.hotel_id != tenant_id,
+        )
+    )
+    duplicate_route = db.scalar(
+        select(HotelVoiceAgent.hotel_id).where(
+            HotelVoiceAgent.inbound_phone_number == payload.inbound_phone_number,
+            HotelVoiceAgent.inbound_phone_number.is_not(None),
+            HotelVoiceAgent.hotel_id != tenant_id,
+        )
+    ) if payload.inbound_phone_number else None
+    duplicate_fish_id = db.scalar(
+        select(HotelVoiceAgent.hotel_id).where(
+            HotelVoiceAgent.fish_phone_number_id == payload.fish_phone_number_id,
+            HotelVoiceAgent.fish_phone_number_id.is_not(None),
+            HotelVoiceAgent.hotel_id != tenant_id,
+        )
+    ) if payload.fish_phone_number_id else None
+    if duplicate_agent or duplicate_route or duplicate_fish_id:
+        raise HTTPException(409, "Fish Audio agents and phone numbers must be unique to one hotel.")
+    if payload.inbound_phone_number and not payload.fish_phone_number_id:
+        raise HTTPException(422, "A Fish Audio phone number ID is required for inbound call routing.")
+    agent_service = FishAudioAgentService()
+    try:
+        fish_phone_number = None
+        if payload.fish_phone_number_id:
+            fish_phone = await agent_service.get_phone_number(payload.fish_phone_number_id)
+            if fish_phone.get("agent_id") != payload.fish_agent_id:
+                raise HTTPException(409, "The Fish Audio phone number is not bound to this hotel's agent.")
+            fish_phone_number = fish_phone["phone_number"]
+        await agent_service.publish_configuration(
+            payload.fish_agent_id,
+            payload.execution_mode,
+            payload.asr_model,
+            payload.tts_model,
+            payload.voice_id,
+        )
+    except FishAudioAgentError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    config = db.get(HotelVoiceAgent, tenant_id)
+    if config is None:
+        config = HotelVoiceAgent(hotel_id=tenant_id, **payload.model_dump())
+        db.add(config)
+    else:
+        for name, value in payload.model_dump().items():
+            setattr(config, name, value)
+    config.fish_phone_number = fish_phone_number
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Fish Audio agent and phone numbers must be unique to one hotel.") from exc
+    db.refresh(config)
+    return voice_agent_to_dict(config)
+
+
+@router.post("/voice/session")
+async def create_staff_voice_session(
+    hotel_id: int | None = None,
+    user: StaffUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    tenant_id = scoped_hotel_id(user, hotel_id)
+    config = resolve_hotel_voice_agent(db, tenant_id)
+    if config is None:
+        raise HTTPException(503, "Configure a published Fish Audio agent for this hotel.")
+    try:
+        session = await FishAudioAgentService().create_session(
+            config.fish_agent_id,
+            end_user_id=f"{tenant_id}:{user.id}",
+        )
+    except FishAudioAgentError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    create_hosted_call(db, tenant_id, session["session_id"], config.fish_agent_id, user.id, user.phone)
+    db.commit()
+    return session
+
+
+@router.post("/voice/sessions/{session_id}/complete")
+async def complete_staff_voice_session(
+    session_id: str,
+    user: StaffUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    conditions = [
+        Call.provider_call_id == f"fish:{session_id}",
+        Call.user_id == user.id,
+        Call.hotel_id == scoped_hotel_id(user),
+    ]
+    call = db.scalar(select(Call).where(*conditions))
+    if call is None:
+        raise HTTPException(404, "Voice session not found.")
+    try:
+        detail = await FishAudioAgentService().get_session(session_id)
+    except FishAudioAgentError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    if detail.get("agent_id") and detail["agent_id"] != call.fish_agent_id:
+        raise HTTPException(502, "Fish Audio session does not match the hotel's configured agent.")
+    complete_hosted_call(db, call, detail)
+    db.commit()
+    return {"call_id": call.id, "status": call.status, "transcript_available": bool(call.transcripts)}
 
 
 @router.get("/dashboard/summary")
@@ -108,54 +235,6 @@ def dashboard(
             )
         ) or 0,
     }
-
-
-@router.get("/admin/system-summary")
-def system_summary(
-    user: StaffUser = Depends(require_roles("super_admin")),
-    db: Session = Depends(get_db),
-):
-    hotels = db.scalars(select(Hotel).order_by(Hotel.name)).all()
-    properties = []
-    for hotel in hotels:
-        properties.append({
-            "id": hotel.id,
-            "name": hotel.name,
-            "guests": db.scalar(select(func.count(Guest.id)).where(Guest.hotel_id == hotel.id)) or 0,
-            "reservations": db.scalar(select(func.count(Reservation.id)).where(Reservation.hotel_id == hotel.id)) or 0,
-            "calls": db.scalar(select(func.count(Call.id)).where(Call.hotel_id == hotel.id)) or 0,
-            "open_requests": db.scalar(select(func.count(ServiceRequest.id)).where(
-                ServiceRequest.hotel_id == hotel.id,
-                ServiceRequest.status.in_(("submitted", "acknowledged", "in_progress", "waiting_for_guest")),
-            )) or 0,
-        })
-    return {
-        "properties": len(hotels),
-        "active_users": db.scalar(select(func.count(StaffUser.id)).where(
-            StaffUser.active.is_(True),
-            StaffUser.deleted_at.is_(None),
-        )) or 0,
-        "guests": db.scalar(select(func.count(Guest.id))) or 0,
-        "reservations": db.scalar(select(func.count(Reservation.id))) or 0,
-        "calls": db.scalar(select(func.count(Call.id))) or 0,
-        "open_service_requests": db.scalar(select(func.count(ServiceRequest.id)).where(
-            ServiceRequest.status.in_(("submitted", "acknowledged", "in_progress", "waiting_for_guest")),
-        )) or 0,
-        "properties_breakdown": properties,
-    }
-
-
-@router.post("/chat")
-async def chat(payload: ChatRequest, user: StaffUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    hotel_id = scoped_hotel_id(user, payload.hotel_id)
-    try:
-        return await handle_message(
-            db, hotel_id, payload.message, payload.session_id, payload.language, payload.guest_name, payload.phone
-        )
-    except LLMNotConfigured as exc:
-        raise HTTPException(503, str(exc))
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, "Configured LLM provider request failed.") from exc
 
 
 @router.post("/voice/transcribe")

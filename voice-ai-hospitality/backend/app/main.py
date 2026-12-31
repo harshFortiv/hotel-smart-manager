@@ -4,7 +4,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 import logging
 import json
@@ -12,7 +11,7 @@ import time
 from datetime import datetime, timezone
 
 from app.config import settings
-from app.database import engine
+from app.database import check_database_connection, database_connection_target
 from app.api.auth_routes import router as auth_router
 from app.api.document_routes import router as document_router
 from app.api.user_routes import router as user_router
@@ -23,6 +22,10 @@ from app.telephony.twilio_webhook import router as telephony_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logging.getLogger(__name__).info(
+        "database_connection_configured",
+        extra={"database_target": database_connection_target()},
+    )
     app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
     try:
         yield
@@ -54,8 +57,7 @@ def health():
 @app.get("/ready")
 async def readiness(request: Request):
     try:
-        with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
+        check_database_connection()
         if settings.environment == "production":
             await request.app.state.redis.ping()
     except (RedisError, SQLAlchemyError) as exc:

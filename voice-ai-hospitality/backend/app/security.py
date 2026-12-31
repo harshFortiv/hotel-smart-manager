@@ -13,8 +13,8 @@ from app.database import get_db
 from app.models import StaffUser
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/token")
-ROLES = {"super_admin", "hotel_admin", "receptionist", "document_reviewer", "guest"}
-STAFF_ROLES = {"super_admin", "hotel_admin", "receptionist", "document_reviewer"}
+ROLES = {"admin", "staff", "guest"}
+STAFF_ROLES = {"admin", "staff"}
 
 
 def hash_password(password: str) -> str:
@@ -67,12 +67,8 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
 
 
 def scoped_hotel_id(user: StaffUser, requested_hotel_id: int | None = None) -> int:
-    if user.role == "super_admin":
-        if requested_hotel_id is None:
-            raise HTTPException(422, "hotel_id is required for Super Admin requests.")
-        return requested_hotel_id
     if user.hotel_id is None:
-        raise HTTPException(403, "This account is not assigned to a hotel.")
+        raise HTTPException(403, "This account is not assigned to the hotel.")
     if requested_hotel_id is not None and requested_hotel_id != user.hotel_id:
         raise HTTPException(404, "Resource not found.")
     return user.hotel_id

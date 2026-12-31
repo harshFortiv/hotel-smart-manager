@@ -27,14 +27,6 @@ class KnowledgeCreate(BaseModel):
     category: str = "faq"
     hotel_id: int | None = None
 
-class ChatRequest(BaseModel):
-    message: str = Field(min_length=1)
-    session_id: str = Field(min_length=1, max_length=120)
-    hotel_id: int | None = None
-    language: str = "auto"
-    guest_name: str | None = None
-    phone: str | None = None
-
 class EscalationCreate(BaseModel):
     reason: str
     guest_name: str | None = None
@@ -59,35 +51,43 @@ class DocumentMetadataUpdate(BaseModel):
 class DocumentDecision(BaseModel):
     notes: str | None = Field(default=None, max_length=2000)
 
+class DocumentReviewerAssignment(BaseModel):
+    reviewer_id: int | None = Field(default=None, gt=0)
+
 
 class HotelCreate(BaseModel):
     name: str = Field(min_length=1, max_length=180)
     timezone: str = Field(min_length=1, max_length=80)
 
 class UserCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     full_name: str = Field(min_length=1, max_length=180)
     email: str = Field(min_length=5, max_length=180, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     phone: str = Field(min_length=5, max_length=40)
     password: str = Field(min_length=12, max_length=128)
-    role: Literal["hotel_admin", "receptionist", "document_reviewer", "guest"]
-    hotel_id: int = Field(gt=0)
+    role: Literal["admin", "staff", "guest"]
     is_active: bool = True
+    can_review_documents: bool = False
 
 class GuestRegistration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     full_name: str = Field(min_length=1, max_length=180)
     email: str = Field(min_length=5, max_length=180, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     phone: str = Field(min_length=5, max_length=40)
     password: str = Field(min_length=12, max_length=128)
-    hotel_id: int = Field(gt=0)
 
 class UserUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     full_name: str | None = Field(default=None, min_length=1, max_length=180)
     email: str | None = Field(default=None, min_length=5, max_length=180, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     phone: str | None = Field(default=None, min_length=5, max_length=40)
     password: str | None = Field(default=None, min_length=12, max_length=128)
-    role: Literal["hotel_admin", "receptionist", "document_reviewer", "guest"] | None = None
-    hotel_id: int | None = Field(default=None, gt=0)
+    role: Literal["admin", "staff", "guest"] | None = None
     is_active: bool | None = None
+    can_review_documents: bool | None = None
 
 class HotelProfileUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=180)
@@ -107,6 +107,17 @@ class HotelProfileUpdate(BaseModel):
     restaurant_info: str | None = Field(default=None, max_length=2000)
     facilities: list[str] | None = None
     services: list[str] | None = None
+
+
+class HotelVoiceAgentUpdate(BaseModel):
+    fish_agent_id: str = Field(min_length=1, max_length=120)
+    execution_mode: Literal["pipeline", "realtime"] = "pipeline"
+    inbound_phone_number: str | None = Field(default=None, min_length=8, max_length=40, pattern=r"^\+[1-9]\d{7,14}$")
+    fish_phone_number_id: str | None = Field(default=None, min_length=1, max_length=120)
+    asr_model: str = Field(default="transcribe-2-pro", min_length=1, max_length=80)
+    tts_model: str = Field(default="s3-pro", min_length=1, max_length=80)
+    voice_id: str | None = Field(default=None, max_length=120)
+
 
 class ServiceRequestCreate(BaseModel):
     category: Literal[
@@ -135,11 +146,6 @@ class CallbackStatusUpdate(BaseModel):
 class CustomerProfileUpdate(BaseModel):
     full_name: str | None = Field(default=None, min_length=1, max_length=180)
     phone: str | None = Field(default=None, min_length=5, max_length=40)
-
-class CustomerChatRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=5000)
-    session_id: str = Field(min_length=1, max_length=120)
-    language: str = Field(default="auto", max_length=30)
 
 class VoiceText(BaseModel):
     text: str = Field(min_length=1, max_length=5000)

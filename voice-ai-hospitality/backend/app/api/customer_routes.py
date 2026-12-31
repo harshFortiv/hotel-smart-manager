@@ -14,7 +14,6 @@ from app.database import get_db
 from app.models import Call, Guest, StaffUser, Transcript, utcnow_naive
 from app.schemas import (
     CallbackRequestCreate,
-    CustomerChatRequest,
     CustomerProfileUpdate,
     ServiceRequestCreate,
     VoiceText,
@@ -31,16 +30,24 @@ from app.services.customer_service import (
     request_to_dict,
     update_service_request,
 )
-from app.services.document_storage import DocumentStorage
+from app.services.document_storage import DocumentStorage, InvalidStorageKey, StorageObjectNotFound
 from app.services.fish_audio import FishAudioNotConfigured, FishAudioService
-from app.services.llm_service import LLMNotConfigured
-from app.services.orchestrator import handle_message
+from app.services.fish_audio_agents import FishAudioAgentError, FishAudioAgentService
 from app.services.property_service import property_to_dict
 from app.services.user_service import log_user_activity
+from app.services.voice_agent_configuration import resolve_hotel_voice_agent
+from app.services.voice_call_service import complete_hosted_call, create_hosted_call
 
 router = APIRouter(tags=["customer portal"])
 storage = DocumentStorage()
 customer = require_roles("guest")
+
+
+def _read_stored_file(key: str) -> bytes:
+    try:
+        return storage.read(key)
+    except (InvalidStorageKey, StorageObjectNotFound) as exc:
+        raise HTTPException(404, "Request attachment not found.") from exc
 
 
 @router.get("/api/customer/property")
@@ -152,7 +159,7 @@ def customer_request_attachment(
     if not request.attachment_key:
         raise HTTPException(404, "Request attachment not found.")
     return Response(
-        storage.read(request.attachment_key),
+        _read_stored_file(request.attachment_key),
         media_type=request.attachment_mime_type or "application/octet-stream",
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(request.attachment_name or 'attachment')}",
@@ -228,13 +235,61 @@ def customer_call_transcript(
 
 
 @router.get("/api/customer/voice/availability")
-def voice_availability(user: StaffUser = Depends(customer)):
+def voice_availability(user: StaffUser = Depends(customer), db: Session = Depends(get_db)):
+    config = resolve_hotel_voice_agent(db, get_customer_property(db, user).id)
     return {
         "fish_audio_configured": bool(settings.fish_api_key),
-        "llm_configured": bool(settings.llm_api_key),
-        "voice_turns_available": bool(settings.fish_api_key and settings.llm_api_key),
-        "live_streaming_available": False,
+        "agent_configured": config is not None,
+        "voice_turns_available": bool(settings.fish_api_key and config),
+        "execution_mode": config.execution_mode if config else None,
+        "live_streaming_available": bool(settings.fish_api_key and config),
     }
+
+
+@router.post("/api/customer/voice/session")
+async def customer_voice_session(
+    user: StaffUser = Depends(customer),
+    db: Session = Depends(get_db),
+):
+    hotel_id = get_customer_property(db, user).id
+    config = resolve_hotel_voice_agent(db, hotel_id)
+    if config is None:
+        raise HTTPException(503, "A published Fish Audio agent is not configured for this hotel.")
+    try:
+        session = await FishAudioAgentService().create_session(
+            config.fish_agent_id,
+            end_user_id=f"{hotel_id}:{user.id}",
+        )
+    except FishAudioAgentError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    create_hosted_call(db, hotel_id, session["session_id"], config.fish_agent_id, user.id, user.phone)
+    db.commit()
+    return session
+
+
+@router.post("/api/customer/voice/sessions/{session_id}/complete")
+async def complete_customer_voice_session(
+    session_id: str,
+    user: StaffUser = Depends(customer),
+    db: Session = Depends(get_db),
+):
+    hotel_id = get_customer_property(db, user).id
+    call = db.scalar(select(Call).where(
+        Call.provider_call_id == f"fish:{session_id}",
+        Call.user_id == user.id,
+        Call.hotel_id == hotel_id,
+    ))
+    if call is None:
+        raise HTTPException(404, "Voice session not found.")
+    try:
+        detail = await FishAudioAgentService().get_session(session_id)
+    except FishAudioAgentError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    if detail.get("agent_id") and detail["agent_id"] != call.fish_agent_id:
+        raise HTTPException(502, "Fish Audio session does not match the hotel's configured agent.")
+    complete_hosted_call(db, call, detail)
+    db.commit()
+    return {"call_id": call.id, "status": call.status, "transcript_available": bool(call.transcripts)}
 
 
 @router.post("/api/customer/voice/transcribe")
@@ -252,32 +307,6 @@ async def customer_transcribe(
     except httpx.HTTPError as exc:
         raise HTTPException(502, "Fish Audio transcription provider request failed.") from exc
     return {"text": text}
-
-
-@router.post("/api/customer/voice/chat")
-async def customer_voice_chat(
-    payload: CustomerChatRequest,
-    user: StaffUser = Depends(customer),
-    db: Session = Depends(get_db),
-):
-    hotel_id = get_customer_property(db, user).id
-    guest = db.scalar(select(Guest).where(Guest.account_user_id == user.id, Guest.hotel_id == hotel_id))
-    try:
-        return await handle_message(
-            db,
-            hotel_id,
-            payload.message,
-            payload.session_id,
-            payload.language,
-            user.full_name,
-            user.phone,
-            user_id=user.id,
-            guest_id=guest.id if guest else None,
-        )
-    except LLMNotConfigured as exc:
-        raise HTTPException(503, str(exc))
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, "Configured LLM provider request failed.") from exc
 
 
 @router.post("/api/customer/voice/synthesize")

@@ -207,7 +207,7 @@ def update_service_request(
             StaffUser.hotel_id == request.hotel_id,
             StaffUser.active.is_(True),
             StaffUser.deleted_at.is_(None),
-            StaffUser.role.in_(("hotel_admin", "receptionist")),
+            StaffUser.role.in_(("admin", "staff")),
         ))
         if staff is None:
             raise HTTPException(422, "Assigned staff member must be active and belong to this property.")
